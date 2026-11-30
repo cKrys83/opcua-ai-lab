@@ -77,6 +77,28 @@ JEV_API_KEY=<openrouter key> scripts/bench.sh jev_latency jev_note jev_repro   #
 
 Pin a model version before any reproducibility run: a floating alias can change under you.
 
+## The fast path
+
+By default the advisor asks the engine once per publish, one call at a time. For speed:
+
+```sh
+advisor live --engine jev --publish-ms 1000 --fast-ms 100 \
+    --trigger change --heartbeat-ms 1000 --max-inflight 4 --hedge-ms 250 --out out/run
+```
+
+- `--fast-ms` opens a second subscription for alarms and discrete states; the analog
+  context stays on `--publish-ms`.
+- `--trigger change` asks only when the state moved (an alarm, a boolean, a quality class,
+  an analog value ten times its deadband away from the last question), and at least
+  every `--heartbeat-ms`.
+- `--max-inflight` allows parallel calls. An answer about an older state than the one on
+  screen is dropped (`stale`).
+- `--hedge-ms` sends the same request again when the first has not answered in time; the
+  first answer back wins.
+
+`scripts/bench.sh fast event` compares it with plain subscriptions at 1 s, 250 ms and
+100 ms, against Jev.
+
 ## What the guard does before any model is asked
 
 - A node the subscription has not reported yet: no advisory (`held_incomplete`).

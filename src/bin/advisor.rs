@@ -25,7 +25,7 @@ use opcua::types::{
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use opcua_ai_lab::cache::{Snapshot, StateCache};
+use opcua_ai_lab::cache::{significant, Snapshot, StateCache};
 use opcua_ai_lab::canon;
 use opcua_ai_lab::engine::{Engine, JevEngine, OpenAiEngine};
 use opcua_ai_lab::model::{bench_questions, Decision, Questions};
@@ -37,6 +37,12 @@ enum EngineKind {
     Rules,
     Jev,
     Openai,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Trigger {
+    Every,
+    Change,
 }
 
 #[derive(Parser)]
@@ -79,6 +85,22 @@ enum Command {
         /// Seconds to run.
         #[arg(long, default_value_t = 60.0)]
         duration: f64,
+        /// Second subscription at this interval for alarms and discrete states. The
+        /// analog context stays on --publish-ms.
+        #[arg(long)]
+        fast_ms: Option<f64>,
+        /// `every` asks the engine at every publish, `change` only when the state moved.
+        #[arg(long, value_enum, default_value = "every")]
+        trigger: Trigger,
+        /// With --trigger change, ask anyway when nothing was asked for this long.
+        #[arg(long, default_value_t = 1000)]
+        heartbeat_ms: u64,
+        /// Engine calls allowed at the same time. Answers are shown in state order only.
+        #[arg(long, default_value_t = 1)]
+        max_inflight: usize,
+        /// Send the same request a second time if the first has not answered after this.
+        #[arg(long)]
+        hedge_ms: Option<u64>,
     },
     /// Rebuild the states of a recorded stream and ask the engine again.
     Replay {
@@ -128,6 +150,7 @@ fn val(v: Option<Variant>) -> Val {
 /// own: it timestamps the message and hands it over.
 struct Forwarder {
     started: Instant,
+    sub: u8,
     tx: mpsc::UnboundedSender<Batch>,
 }
 
@@ -159,6 +182,7 @@ impl OnSubscriptionNotificationCore for Forwarder {
             recv_wall_us: wall_us(),
             recv_mono_us: self.started.elapsed().as_micros() as u64,
             items,
+            sub: self.sub,
         });
     }
 }
@@ -198,27 +222,83 @@ fn advisory_line(snapshot: &Snapshot, engine: &Engine, status: &str, decision: O
 
 struct Finished {
     snapshot: Snapshot,
+    /// Order of the state among the data batches received.
+    n: u64,
     started: Instant,
     /// `None` when the call was dropped at the deadline.
     result: Option<anyhow::Result<Decision>>,
+    hedged: bool,
+    hedge_won: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn live(
+struct LiveOptions {
     endpoint: String,
     publish_ms: f64,
     sampling_ms: f64,
     queue: u32,
-    engine: Engine,
     deadline_ms: f64,
     wait_late: bool,
     include_note: bool,
     out: PathBuf,
     duration: f64,
-) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&out)?;
-    let mut stream = record::Writer::create(&out.join("stream.jsonl"))?;
-    let mut advisories = record::Writer::create(&out.join("advisories.jsonl"))?;
+    fast_ms: Option<f64>,
+    trigger: Trigger,
+    heartbeat_ms: u64,
+    max_inflight: usize,
+    hedge_ms: Option<u64>,
+}
+
+/// Alarms, booleans and the scoring node travel on the fast subscription when there is one.
+fn on_fast_path(spec: &opcua_ai_lab::nodes::NodeSpec) -> bool {
+    use opcua_ai_lab::nodes::Role;
+    matches!(spec.role, Role::Alarm | Role::Truth) || matches!(spec.kind, Kind::Bool)
+}
+
+fn monitored_items(ns: u16, sampling_ms: f64, queue: u32, pick: impl Fn(&opcua_ai_lab::nodes::NodeSpec) -> bool) -> Vec<MonitoredItemCreateRequest> {
+    NODES
+        .iter()
+        .filter(|n| pick(n))
+        .map(|n| {
+            let filter = match n.kind {
+                Kind::Analog { deadband, .. } if deadband > 0.0 => ExtensionObject::from_message(DataChangeFilter {
+                    trigger: DataChangeTrigger::StatusValue,
+                    deadband_type: DeadbandType::Absolute as u32,
+                    deadband_value: deadband,
+                }),
+                _ => ExtensionObject::null(),
+            };
+            MonitoredItemCreateRequest::new(
+                ReadValueId::from(NodeId::new(ns, n.id)),
+                MonitoringMode::Reporting,
+                MonitoringParameters { client_handle: 0, sampling_interval: sampling_ms, filter, queue_size: queue, discard_oldest: true },
+            )
+        })
+        .collect()
+}
+
+/// One engine call, optionally hedged: if no answer after `hedge`, the same request goes
+/// out a second time and the first answer back wins.
+async fn call_engine(engine: &Engine, state: &Value, questions: &Questions, hedge: Option<Duration>) -> (anyhow::Result<Decision>, bool, bool) {
+    let first = engine.decide(state, questions);
+    tokio::pin!(first);
+    let Some(hedge) = hedge else { return (first.await, false, false) };
+    tokio::select! {
+        r = &mut first => (r, false, false),
+        _ = tokio::time::sleep(hedge) => {
+            let second = engine.decide(state, questions);
+            tokio::pin!(second);
+            tokio::select! {
+                r = &mut first => (r, true, false),
+                r = &mut second => (r, true, true),
+            }
+        }
+    }
+}
+
+async fn live(o: LiveOptions, engine: Engine) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&o.out)?;
+    let mut stream = record::Writer::create(&o.out.join("stream.jsonl"))?;
+    let mut advisories = record::Writer::create(&o.out.join("advisories.jsonl"))?;
     let engine = std::sync::Arc::new(engine);
     let questions: std::sync::Arc<Questions> = std::sync::Arc::new(bench_questions());
 
@@ -235,7 +315,7 @@ async fn live(
 
     let (session, event_loop) = client
         .connect_to_matching_endpoint(
-            (endpoint.as_str(), SecurityPolicy::None.to_str(), MessageSecurityMode::None, UserTokenPolicy::anonymous()),
+            (o.endpoint.as_str(), SecurityPolicy::None.to_str(), MessageSecurityMode::None, UserTokenPolicy::anonymous()),
             IdentityToken::Anonymous,
         )
         .await
@@ -243,107 +323,105 @@ async fn live(
     let event_loop = event_loop.spawn();
     session.wait_for_connection().await;
 
-    let ns = session
-        .get_namespace_index(NAMESPACE_URI)
-        .await
-        .map_err(|e| anyhow!("namespace lookup: {e}"))?;
+    let ns = session.get_namespace_index(NAMESPACE_URI).await.map_err(|e| anyhow!("namespace lookup: {e}"))?;
 
     let started = Instant::now();
     let (tx, mut rx) = mpsc::unbounded_channel::<Batch>();
     const KEEP_ALIVE_COUNT: u32 = 3;
-    let subscription_id = session
-        .create_subscription(
-            Duration::from_secs_f64(publish_ms / 1000.0),
-            KEEP_ALIVE_COUNT * 10,
-            KEEP_ALIVE_COUNT,
-            0,
-            0,
-            true,
-            Forwarder { started, tx },
-        )
+
+    let revised = |id: u32, asked: f64| {
+        let state = session.subscription_state().lock();
+        state.get(id).map(|s| s.publishing_interval().as_secs_f64() * 1000.0).unwrap_or(asked)
+    };
+
+    // Main subscription: everything, or only the analog context when a fast one exists.
+    let main_id = session
+        .create_subscription(Duration::from_secs_f64(o.publish_ms / 1000.0), KEEP_ALIVE_COUNT * 10, KEEP_ALIVE_COUNT, 0, 0, true,
+            Forwarder { started, sub: 0, tx: tx.clone() })
         .await
         .map_err(|e| anyhow!("create subscription: {e}"))?;
-
-    let items: Vec<MonitoredItemCreateRequest> = NODES
-        .iter()
-        .map(|n| {
-            let filter = match n.kind {
-                Kind::Analog { deadband, .. } if deadband > 0.0 => ExtensionObject::from_message(DataChangeFilter {
-                    trigger: DataChangeTrigger::StatusValue,
-                    deadband_type: DeadbandType::Absolute as u32,
-                    deadband_value: deadband,
-                }),
-                _ => ExtensionObject::null(),
-            };
-            MonitoredItemCreateRequest::new(
-                ReadValueId::from(NodeId::new(ns, n.id)),
-                MonitoringMode::Reporting,
-                MonitoringParameters {
-                    client_handle: 0,
-                    sampling_interval: sampling_ms,
-                    filter,
-                    queue_size: queue,
-                    discard_oldest: true,
-                },
-            )
-        })
-        .collect();
+    let fast = o.fast_ms.is_some();
     let created = session
-        .create_monitored_items(subscription_id, TimestampsToReturn::Both, items)
+        .create_monitored_items(main_id, TimestampsToReturn::Both, monitored_items(ns, o.sampling_ms, o.queue, |n| !fast || !on_fast_path(n)))
         .await
         .map_err(|e| anyhow!("create monitored items: {e}"))?;
-    let accepted = created.iter().filter(|c| c.result.status_code.is_good()).count();
+    let mut accepted = created.iter().filter(|c| c.result.status_code.is_good()).count();
+    let revised_ms = revised(main_id, o.publish_ms);
 
-    // The server is allowed to answer with another interval than the one asked for.
-    let revised_ms = {
-        let state = session.subscription_state().lock();
-        state.get(subscription_id).map(|s| s.publishing_interval().as_secs_f64() * 1000.0).unwrap_or(publish_ms)
-    };
+    // Fast subscription: alarms and discrete states, sampled and published as fast as allowed.
+    let mut fast_revised = None;
+    if let Some(fast_ms) = o.fast_ms {
+        let fast_id = session
+            .create_subscription(Duration::from_secs_f64(fast_ms / 1000.0), KEEP_ALIVE_COUNT * 10, KEEP_ALIVE_COUNT, 0, 1, true,
+                Forwarder { started, sub: 1, tx: tx.clone() })
+            .await
+            .map_err(|e| anyhow!("create fast subscription: {e}"))?;
+        let created = session
+            .create_monitored_items(fast_id, TimestampsToReturn::Both, monitored_items(ns, fast_ms, o.queue, on_fast_path))
+            .await
+            .map_err(|e| anyhow!("create fast monitored items: {e}"))?;
+        accepted += created.iter().filter(|c| c.result.status_code.is_good()).count();
+        fast_revised = Some(revised(fast_id, fast_ms));
+    }
+    drop(tx);
+
     stream.write(&Record::Header(Header {
-        endpoint: endpoint.clone(),
-        requested_publishing_ms: publish_ms,
+        endpoint: o.endpoint.clone(),
+        requested_publishing_ms: o.publish_ms,
         revised_publishing_ms: revised_ms,
-        sampling_ms,
-        queue_size: queue,
+        sampling_ms: o.sampling_ms,
+        queue_size: o.queue,
         monitored_items: accepted,
+        fast_requested_ms: o.fast_ms,
+        fast_revised_ms: fast_revised,
     }))?;
     eprintln!(
-        "advisor: subscribed, {accepted}/{} items, publishing {revised_ms} ms (asked {publish_ms}), engine {}",
+        "advisor: {accepted}/{} items, publishing {revised_ms} ms, fast {fast_revised:?} ms, engine {}",
         NODES.len(),
         engine.name()
     );
 
-    let deadline = Duration::from_secs_f64(deadline_ms / 1000.0);
-    // Silence longer than the keep-alive period plus a margin means the link is gone.
+    let deadline = Duration::from_secs_f64(o.deadline_ms / 1000.0);
+    let hedge = o.hedge_ms.map(Duration::from_millis);
+    let heartbeat = Duration::from_millis(o.heartbeat_ms);
     let comm_timeout = Duration::from_secs_f64(revised_ms / 1000.0 * f64::from(KEEP_ALIVE_COUNT) * 1.5);
-    let mut cache = StateCache::new(include_note);
+    let mut cache = StateCache::new(o.include_note);
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Finished>();
-    let mut busy = false;
-    let mut waiting: Option<Snapshot> = None;
+    let mut inflight = 0usize;
+    let mut waiting: Option<(Snapshot, u64)> = None;
     let mut data_batches: u64 = 0;
     let mut superseded: u64 = 0;
+    let mut quiet: u64 = 0;
+    let mut calls: u64 = 0;
+    let mut stale: u64 = 0;
+    let mut hedged_calls: u64 = 0;
+    let mut last_shown: u64 = 0;
+    let mut last_sent: Option<Value> = None;
+    let mut last_call = Instant::now();
     let mut comm_ok = true;
     let mut last_rx = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
 
-    let start_call = |snapshot: Snapshot, batch_no: u64| {
+    let start_call = |snapshot: Snapshot, n: u64| {
         let engine = engine.clone();
         let questions = questions.clone();
         let done_tx = done_tx.clone();
+        let wait_late = o.wait_late;
         tokio::spawn(async move {
             let started = Instant::now();
-            let call = engine.decide(&snapshot.state, &questions);
-            let result = if wait_late {
-                Some(call.await)
+            let call = call_engine(&engine, &snapshot.state, &questions, hedge);
+            let (result, hedged, hedge_won) = if wait_late {
+                let (r, h, w) = call.await;
+                (Some(r), h, w)
             } else {
-                tokio::time::timeout(deadline, call).await.ok()
+                match tokio::time::timeout(deadline, call).await {
+                    Ok((r, h, w)) => (Some(r), h, w),
+                    Err(_) => (None, hedge.is_some_and(|h| h < deadline), false),
+                }
             };
-            let _ = done_tx.send(Finished { snapshot, started, result });
+            let _ = done_tx.send(Finished { snapshot, n, started, result, hedged, hedge_won });
         });
-        batch_no
     };
-    let mut in_flight_batch_no = 0;
-    let mut waiting_batch_no = 0;
 
     loop {
         tokio::select! {
@@ -364,26 +442,35 @@ async fn live(
                     advisories.write(&advisory_line(&snapshot, &engine, reason, None, json!({"missing": snapshot.missing, "bad": snapshot.bad})))?;
                     continue;
                 }
-                // One call at a time. While it runs, only the newest state is kept waiting.
-                if busy {
-                    if let Some(old) = waiting.replace(snapshot) {
-                        superseded += 1;
-                        advisories.write(&advisory_line(&old, &engine, "superseded", None, json!({})))?;
-                    }
-                    waiting_batch_no = data_batches;
-                } else {
-                    busy = true;
-                    in_flight_batch_no = start_call(snapshot, data_batches);
+                if o.trigger == Trigger::Change
+                    && !significant(last_sent.as_ref(), &snapshot.state)
+                    && last_call.elapsed() < heartbeat
+                {
+                    quiet += 1;
+                    continue;
+                }
+                last_sent = Some(snapshot.state.clone());
+                last_call = Instant::now();
+                if inflight < o.max_inflight {
+                    inflight += 1;
+                    calls += 1;
+                    start_call(snapshot, data_batches);
+                } else if let Some((old, _)) = waiting.replace((snapshot, data_batches)) {
+                    superseded += 1;
+                    advisories.write(&advisory_line(&old, &engine, "superseded", None, json!({})))?;
                 }
             }
             Some(done) = done_rx.recv() => {
+                inflight -= 1;
                 let latency_ms = done.started.elapsed().as_secs_f64() * 1000.0;
+                hedged_calls += u64::from(done.hedged);
                 let extra = json!({
+                    "n": done.n,
                     "latency_ms": canon::round(latency_ms, 2),
-                    "deadline_ms": deadline_ms,
-                    // Data batches that arrived while the engine was thinking.
-                    "batches_behind": data_batches - in_flight_batch_no,
-                    // From the last change in the plant to the advisory being ready.
+                    "deadline_ms": o.deadline_ms,
+                    "hedged": done.hedged,
+                    "hedge_won": done.hedge_won,
+                    "batches_behind": data_batches - done.n,
                     "source_to_advisory_ms": canon::round((wall_us() - done.snapshot.newest_source_ts_us) as f64 / 1000.0, 1),
                     "ready_wall_us": wall_us(),
                 });
@@ -395,13 +482,27 @@ async fn live(
                         advisories.write(&line)?;
                     }
                     Some(Ok(decision)) => {
-                        let status = if !comm_ok { "held_comm" } else if latency_ms > deadline_ms { "late" } else { "delivered" };
+                        // An answer about an older state than the one on screen never replaces it.
+                        let status = if done.n <= last_shown {
+                            stale += 1;
+                            "stale"
+                        } else if !comm_ok {
+                            "held_comm"
+                        } else if latency_ms > o.deadline_ms {
+                            "late"
+                        } else {
+                            last_shown = done.n;
+                            "delivered"
+                        };
                         advisories.write(&advisory_line(&done.snapshot, &engine, status, Some(&decision), extra))?;
                     }
                 }
-                match waiting.take() {
-                    Some(next) if comm_ok => in_flight_batch_no = start_call(next, waiting_batch_no),
-                    _ => busy = false,
+                if comm_ok && inflight < o.max_inflight {
+                    if let Some((next, n)) = waiting.take() {
+                        inflight += 1;
+                        calls += 1;
+                        start_call(next, n);
+                    }
                 }
             }
             _ = tick.tick() => {
@@ -411,7 +512,7 @@ async fn live(
                     advisories.write(&json!({"kind": "event", "event": "comm_lost", "mono_us": started.elapsed().as_micros() as u64,
                         "silent_ms": canon::round(last_rx.elapsed().as_secs_f64() * 1000.0, 0)}))?;
                 }
-                if started.elapsed().as_secs_f64() >= duration {
+                if started.elapsed().as_secs_f64() >= o.duration {
                     break;
                 }
             }
@@ -421,13 +522,24 @@ async fn live(
     advisories.write(&json!({
         "kind": "summary",
         "engine": engine.name(),
-        "requested_publishing_ms": publish_ms,
+        "requested_publishing_ms": o.publish_ms,
         "revised_publishing_ms": revised_ms,
-        "sampling_ms": sampling_ms,
-        "queue_size": queue,
-        "deadline_ms": deadline_ms,
+        "fast_requested_ms": o.fast_ms,
+        "fast_revised_ms": fast_revised,
+        "sampling_ms": o.sampling_ms,
+        "queue_size": o.queue,
+        "deadline_ms": o.deadline_ms,
+        "trigger": if o.trigger == Trigger::Change { "change" } else { "every" },
+        "heartbeat_ms": o.heartbeat_ms,
+        "max_inflight": o.max_inflight,
+        "hedge_ms": o.hedge_ms,
+        "duration_s": o.duration,
         "data_batches": data_batches,
+        "quiet": quiet,
+        "calls": calls,
+        "hedged_calls": hedged_calls,
         "superseded": superseded,
+        "stale": stale,
         "lost_messages": cache.lost_messages,
     }))?;
     // The server may already be gone: never let a polite goodbye hang the process.
@@ -483,21 +595,30 @@ async fn main() -> anyhow::Result<()> {
             include_note,
             out,
             duration,
+            fast_ms,
+            trigger,
+            heartbeat_ms,
+            max_inflight,
+            hedge_ms,
         } => {
             let engine = build_engine(engine, Duration::from_millis(engine_timeout_ms))?;
-            live(
+            let options = LiveOptions {
                 endpoint,
                 publish_ms,
-                sampling_ms.unwrap_or(publish_ms),
+                sampling_ms: sampling_ms.unwrap_or(publish_ms),
                 queue,
-                engine,
-                deadline_ms.unwrap_or(publish_ms),
+                deadline_ms: deadline_ms.unwrap_or(publish_ms),
                 wait_late,
                 include_note,
                 out,
                 duration,
-            )
-            .await
+                fast_ms,
+                trigger,
+                heartbeat_ms,
+                max_inflight: max_inflight.max(1),
+                hedge_ms,
+            };
+            live(options, engine).await
         }
         Command::Replay { stream, engine, runs, include_note, engine_timeout_ms, out } => {
             let engine = build_engine(engine, Duration::from_millis(engine_timeout_ms))?;

@@ -451,10 +451,169 @@ def real_model(report: list[str]) -> None:
     report.append(table(["Scenario", "States", "Answers naming the true cause", "States where the cause flips between runs", "Wrong answers given", "All runs right after"], body))
 
 
+SETUPS = [
+    ("every_1000", "1 s, asked at every publish"),
+    ("every_250", "250 ms, asked at every publish"),
+    ("every_100", "100 ms, asked at every publish"),
+    ("fast_nohedge", "fast path, no second request"),
+    ("fast", "fast path"),
+]
+
+
+def run_record(d: Path, s: str) -> dict | None:
+    """One live run: delay from the fault to the first interpretation that names it,
+    calls made, call latencies."""
+    stream = rows(d / "stream.jsonl")
+    all_rows = rows(d / "advisories.jsonl")
+    summary = next((r for r in all_rows if r.get("kind") == "summary"), None)
+    if not stream or not summary:
+        return None
+    fault = next(
+        (i["source_ts_us"] for b in stream if b.get("kind") == "batch" for i in b["items"]
+         if i["node"] == "sim.truth" and i["value"] != "none"),
+        None,
+    )
+    adv = [r for r in all_rows if r.get("kind") == "advisory"]
+    shown = [r for r in adv if r["status"] == "delivered"]
+    first = None
+    if fault is not None:
+        first = next((r for r in shown if r["ready_wall_us"] >= fault and choice(r) == s), None)
+    return {
+        "scenario": s,
+        "delay_ms": (first["ready_wall_us"] - fault) / 1000 if first else None,
+        "calls_per_hour": summary["calls"] / summary["duration_s"] * 3600,
+        "latencies": [r["latency_ms"] for r in adv if "latency_ms" in r and r["status"] != "timeout"],
+        "hedged": summary.get("hedged_calls", 0),
+        "calls": summary["calls"],
+        "errors": sum(r["status"] in ("error", "timeout") for r in adv),
+        "stale": summary.get("stale", 0),
+        "false_alarms": sum(choice(r) != "none" for r in shown) if s == "none" else 0,
+        "shown": len(shown),
+    }
+
+
+def event_runs() -> dict[str, list[dict]]:
+    runs: dict[str, list[dict]] = defaultdict(list)
+    for key, _ in SETUPS:
+        for d in sorted((OUT / "event" / key).glob("r*")):
+            r = run_record(d, "pump_trip")
+            if r:
+                runs[key].append(r)
+    return runs
+
+
+def speed_runs() -> dict[str, list[dict]]:
+    """One record per live run of the `fast` step."""
+    runs: dict[str, list[dict]] = defaultdict(list)
+    for key, _ in SETUPS:
+        for s in SCENARIOS:
+            for d in sorted((OUT / "fast" / key / s).glob("r*")):
+                r = run_record(d, s)
+                if r:
+                    runs[key].append(r)
+    return runs
+
+
+def q(values: list[float], p: float) -> float:
+    v = sorted(values)
+    return v[min(len(v) - 1, int(p * len(v)))]
+
+
+def speed(report: list[str]) -> None:
+    runs = speed_runs()
+    if not runs:
+        return
+    report.append("## 9. How fast can the interpretation follow the plant?\n")
+    report.append(
+        "Jev 1.13 through OpenRouter, called from a cloud VM. Five fault scenarios plus normal operation, "
+        "several runs each with the fault at a different phase of the publishing cycle. The delay runs from the "
+        "instant the fault starts in the simulated plant to the moment an interpretation naming it is ready.\n"
+    )
+    body = []
+    for key, label in SETUPS:
+        rs = runs.get(key, [])
+        faults = [r for r in rs if r["scenario"] != "none"]
+        delays = [r["delay_ms"] for r in faults if r["delay_ms"] is not None]
+        lat = [x for r in rs for x in r["latencies"]]
+        calls = sum(r["calls"] for r in rs)
+        if not faults:
+            continue
+        body.append(
+            [
+                label,
+                len(faults),
+                f"{statistics.median(delays):.0f}" if delays else "n/a",
+                f"{q(delays, 0.95):.0f}" if delays else "n/a",
+                f"{max(delays):.0f}" if delays else "n/a",
+                sum(r["delay_ms"] is None for r in faults),
+                f"{statistics.median([r['calls_per_hour'] for r in rs]):,.0f}".replace(",", " "),
+                f"{statistics.median(lat):.0f} / {q(lat, 0.99):.0f} / {max(lat):.0f}" if lat else "n/a",
+                pct(sum(r["hedged"] for r in rs), calls),
+                sum(r["errors"] for r in rs),
+                sum(r["false_alarms"] for r in rs),
+            ]
+        )
+    report.append(
+        table(
+            ["Setup", "Fault runs", "Delay p50 ms", "p95 ms", "max ms", "Never named", "Calls per hour", "Call ms p50 / p99 / max",
+             "Second request sent", "Errors", "False alarms in normal runs"],
+            body,
+        )
+    )
+    per = []
+    for s in SCENARIOS[1:]:
+        row = [s]
+        for key, _ in SETUPS:
+            d = [r["delay_ms"] for r in runs.get(key, []) if r["scenario"] == s and r["delay_ms"] is not None]
+            row.append(f"{statistics.median(d):.0f}" if d else "never")
+        per.append(row)
+    report.append("Median delay per scenario, in ms:\n")
+    report.append(table(["Scenario"] + [label for _, label in SETUPS], per))
+
+    events = event_runs()
+    if events:
+        report.append("### A clean event: the pump trips\n")
+        report.append("The evidence is in the data the instant the fault starts, so the delay is the pipeline's alone.\n")
+        body = []
+        for key, label in SETUPS:
+            rs = events.get(key, [])
+            delays = [r["delay_ms"] for r in rs if r["delay_ms"] is not None]
+            if not rs:
+                continue
+            body.append([label, len(rs), f"{min(delays):.0f}", f"{statistics.median(delays):.0f}", f"{q(delays, 0.9):.0f}",
+                         f"{max(delays):.0f}", sum(r["delay_ms"] is None for r in rs)])
+        report.append(table(["Setup", "Runs", "min ms", "p50 ms", "p90 ms", "max ms", "Never named"], body))
+
+    fig, ax = plt.subplots(figsize=(7.6, 3.4))
+    labels = []
+    source = events if events else runs
+    for y, (key, label) in enumerate(SETUPS[::-1]):
+        delays = [r["delay_ms"] for r in source.get(key, []) if r["scenario"] != "none" and r["delay_ms"] is not None]
+        if not delays:
+            continue
+        labels.append((y, label))
+        jitter = [((i * 37) % 11 - 5) / 40 for i in range(len(delays))]
+        ax.scatter(delays, [y + j for j in jitter], s=26, color=BLUE, alpha=0.75, edgecolor="white", linewidth=0.6, zorder=3)
+        m = statistics.median(delays)
+        ax.plot([m, m], [y - 0.3, y + 0.3], color=INK, linewidth=2.2, zorder=4)
+        ax.text(m, y + 0.36, f"{m:.0f} ms", ha="center", va="bottom", fontsize=8.5, color=INK)
+    ax.set_yticks([y for y, _ in labels], [label for _, label in labels])
+    ax.set_xscale("log")
+    ax.set_xticks([100, 200, 500, 1000, 2000, 5000], ["100", "200", "500", "1 000", "2 000", "5 000"])
+    ax.set_xlabel("Milliseconds from the fault to an interpretation that names it (log scale)")
+    ax.xaxis.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.tick_params(axis="y", length=0)
+    title(ax, "From the pump trip to its interpretation" if events else "From the fault to its interpretation",
+          "Each dot is one run; the bar is the median")
+    fig.savefig(FIG / "speed.png")
+    plt.close(fig)
+
+
 def main() -> None:
     FIG.mkdir(parents=True, exist_ok=True)
     report = ["# Bench results\n", "Generated by `analysis/analyze.py` from the files in `out/`.\n"]
-    for step in (reproducibility, calibration, detection, latency, outage, note, subscription, real_model):
+    for step in (reproducibility, calibration, detection, latency, outage, note, subscription, real_model, speed):
         step(report)
     (OUT / "report.md").write_text("\n".join(report), encoding="utf-8")
     print((OUT / "report.md").read_text(encoding="utf-8"))

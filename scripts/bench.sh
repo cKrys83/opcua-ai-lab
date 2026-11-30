@@ -41,7 +41,7 @@ pair() {
   while [ $# -gt 0 ] && [ "$1" != "--" ]; do server_args+=("$1"); shift; done
   [ $# -gt 0 ] && shift
   rm -rf "$out"
-  "$BIN/sim_server" --port "$port" --scenario "$scenario" --fault-at 15 --duration "$server_s" "${server_args[@]}" 2>/dev/null &
+  "$BIN/sim_server" --port "$port" --scenario "$scenario" --fault-at "${FAULT_AT:-15}" --duration "$server_s" "${server_args[@]}" 2>/dev/null &
   local server=$!
   sleep 1.5
   "$BIN/advisor" live --endpoint "opc.tcp://127.0.0.1:${port}/" --out "$out" --duration "$advisor_s" "$@" 2>/dev/null
@@ -149,6 +149,65 @@ jev_repro() {
   for s in $SCENARIOS; do
     "$BIN/advisor" replay --stream "out/rec/$s/stream.jsonl" --engine jev --runs "${JEV_RUNS:-20}" --out "out/repro/jev/$s.jsonl" &
     jobs_of_step+=($!)
+  done
+  join
+}
+
+# ---- how fast can the interpretation follow the plant? Real model, five setups.
+#   every_1000   one subscription at 1 s, the model asked at every publish, one call at a time
+#   every_250    the same at 250 ms
+#   every_100    the same at 100 ms, four calls at a time (the brute-force way)
+#   fast         alarms and discrete states on a 100 ms subscription, analogs on 1 s,
+#                the model asked only when the state moved (1 s heartbeat), four calls at a time,
+#                a second request sent if the first has not answered after 250 ms
+#   fast_nohedge the same without the second request
+fast() {
+  jev_env
+  echo "== fast: fault to interpretation, ${FAST_REPS:-3} runs per scenario and setup"
+  local common=(--engine jev --deadline-ms 1000 --wait-late)
+  local -A setups=(
+    [every_1000]="--publish-ms 1000"
+    [every_250]="--publish-ms 250"
+    [every_100]="--publish-ms 100 --max-inflight 4"
+    [fast]="--publish-ms 1000 --fast-ms 100 --trigger change --max-inflight 4 --hedge-ms 250"
+    [fast_nohedge]="--publish-ms 1000 --fast-ms 100 --trigger change --max-inflight 4"
+  )
+  local port=5000
+  for rep in $(seq 1 "${FAST_REPS:-3}"); do
+    for setup in every_1000 every_250 every_100 fast fast_nohedge; do
+      local at; at=$(python3 -c "print(15 + 0.37 * $rep)")
+      for s in $SCENARIOS; do
+        # shellcheck disable=SC2086
+        FAULT_AT=$at pair $port "$s" 44 "out/fast/$setup/$s/r$rep" 40 -- ${setups[$setup]} "${common[@]}" &
+        jobs_of_step+=($!); port=$((port + 1)); sleep 0.3
+      done
+      join
+    done
+  done
+}
+
+# ---- the same five setups on a clean event (the pump trips: the evidence is there at once),
+# many runs, the fault landing at a different point of the publishing cycle each time.
+event() {
+  jev_env
+  echo "== event: pump trip, ${EVENT_REPS:-15} runs per setup"
+  local common=(--engine jev --deadline-ms 1000 --wait-late)
+  local -A setups=(
+    [every_1000]="--publish-ms 1000"
+    [every_250]="--publish-ms 250"
+    [every_100]="--publish-ms 100 --max-inflight 4"
+    [fast]="--publish-ms 1000 --fast-ms 100 --trigger change --max-inflight 4 --hedge-ms 250"
+    [fast_nohedge]="--publish-ms 1000 --fast-ms 100 --trigger change --max-inflight 4"
+  )
+  local port=5200 n=0
+  for rep in $(seq 1 "${EVENT_REPS:-15}"); do
+    for setup in every_1000 every_250 every_100 fast fast_nohedge; do
+      local at; at=$(python3 -c "print(round(8 + 0.137 * $rep, 3))")
+      # shellcheck disable=SC2086
+      FAULT_AT=$at pair $port pump_trip 22 "out/event/$setup/r$rep" 18 -- ${setups[$setup]} "${common[@]}" &
+      jobs_of_step+=($!); port=$((port + 1)); n=$((n + 1)); sleep 0.3
+      if [ $((n % 6)) -eq 0 ]; then join; fi
+    done
   done
   join
 }

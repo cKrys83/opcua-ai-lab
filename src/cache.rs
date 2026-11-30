@@ -77,7 +77,9 @@ pub struct StateCache {
     history: BTreeMap<String, VecDeque<(i64, f64)>>,
     /// Active alarms in the order they were raised, with the SourceTimestamp of the edge.
     alarm_sequence: Vec<(String, i64)>,
-    last_seq: Option<u32>,
+    /// Last sequence number seen, per subscription.
+    last_seq: BTreeMap<u8, u32>,
+    seq_any: u32,
     last_publish_us: i64,
     /// NotificationMessages that never arrived, counted from sequence numbers.
     pub lost_messages: u64,
@@ -90,7 +92,8 @@ impl StateCache {
             entries: BTreeMap::new(),
             history: BTreeMap::new(),
             alarm_sequence: Vec::new(),
-            last_seq: None,
+            last_seq: BTreeMap::new(),
+            seq_any: 0,
             last_publish_us: 0,
             lost_messages: 0,
         }
@@ -99,12 +102,13 @@ impl StateCache {
     pub fn apply(&mut self, batch: &Batch) {
         // A keep-alive repeats the next sequence number without consuming it.
         if !batch.items.is_empty() {
-            if let Some(last) = self.last_seq {
+            if let Some(last) = self.last_seq.get(&batch.sub) {
                 if batch.seq > last + 1 {
                     self.lost_messages += u64::from(batch.seq - last - 1);
                 }
             }
-            self.last_seq = Some(batch.seq);
+            self.last_seq.insert(batch.sub, batch.seq);
+            self.seq_any = batch.seq;
         }
         self.last_publish_us = batch.publish_time_us;
 
@@ -228,7 +232,7 @@ impl StateCache {
         let state = Value::Object(state);
 
         Snapshot {
-            seq: self.last_seq.unwrap_or(0),
+            seq: self.seq_any,
             publish_time_us: self.last_publish_us,
             state_hash: canon::hash(&state),
             state,
@@ -240,17 +244,76 @@ impl StateCache {
     }
 }
 
+/// Does `current` differ enough from `sent` (the last state handed to an engine) to be
+/// worth asking again? Discrete changes always are: an alarm raised or cleared, a
+/// boolean flipping, a quality class changing. An analog value is when it has moved by
+/// ten times its deadband since the last call. Trends alone never are.
+pub fn significant(sent: Option<&Value>, current: &Value) -> bool {
+    let Some(sent) = sent else { return true };
+    if sent["alarms"]["sequence"].as_array().map(|a| a.iter().map(|x| &x["alarm"]).collect::<Vec<_>>())
+        != current["alarms"]["sequence"].as_array().map(|a| a.iter().map(|x| &x["alarm"]).collect::<Vec<_>>())
+    {
+        return true;
+    }
+    if sent.get("operator_note") != current.get("operator_note") {
+        return true;
+    }
+    for spec in nodes::NODES {
+        let (a, b) = (&sent["signals"][spec.id], &current["signals"][spec.id]);
+        if a["q"] != b["q"] {
+            return true;
+        }
+        match spec.kind {
+            Kind::Analog { deadband, .. } => {
+                if deadband > 0.0 {
+                    if let (Some(x), Some(y)) = (a["v"].as_f64(), b["v"].as_f64()) {
+                        if (x - y).abs() >= 10.0 * deadband {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if a["v"] != b["v"] {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::record::Item;
+
+    #[test]
+    fn small_analog_moves_do_not_trigger_but_discrete_changes_do() {
+        let base = json!({"signals": {"tank.level": {"v": 50.0, "q": "good"}, "pump.running": {"v": true, "q": "good"}},
+                          "alarms": {"sequence": []}});
+        let mut c = base.clone();
+        c["signals"]["tank.level"]["v"] = json!(50.3);
+        assert!(!significant(Some(&base), &c));
+        c["signals"]["tank.level"]["v"] = json!(50.6);
+        assert!(significant(Some(&base), &c));
+        let mut d = base.clone();
+        d["signals"]["pump.running"]["v"] = json!(false);
+        assert!(significant(Some(&base), &d));
+        let mut e = base.clone();
+        e["alarms"]["sequence"] = json!([{"alarm": "flow_low", "t_s": 0.0}]);
+        assert!(significant(Some(&base), &e));
+        let mut f = base.clone();
+        f["signals"]["tank.level"]["q"] = json!("uncertain");
+        assert!(significant(Some(&base), &f));
+    }
 
     fn item(node: &str, value: Val, ts: i64) -> Item {
         Item { node: node.into(), value, status: 0, source_ts_us: Some(ts), server_ts_us: Some(ts) }
     }
 
     fn batch(seq: u32, t: i64, items: Vec<Item>) -> Batch {
-        Batch { seq, publish_time_us: t, recv_wall_us: 0, recv_mono_us: 0, items }
+        Batch { seq, publish_time_us: t, recv_wall_us: 0, recv_mono_us: 0, items, sub: 0 }
     }
 
     #[test]

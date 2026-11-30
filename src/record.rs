@@ -40,6 +40,9 @@ pub struct Batch {
     pub recv_mono_us: u64,
     /// Empty for a keep-alive.
     pub items: Vec<Item>,
+    /// Which subscription delivered it: 0 for the main (or only) one, 1 for the fast one.
+    #[serde(default)]
+    pub sub: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -50,6 +53,11 @@ pub struct Header {
     pub sampling_ms: f64,
     pub queue_size: u32,
     pub monitored_items: usize,
+    /// Set when a second, faster subscription carries the alarms and discrete states.
+    #[serde(default)]
+    pub fast_requested_ms: Option<f64>,
+    #[serde(default)]
+    pub fast_revised_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
