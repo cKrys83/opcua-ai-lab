@@ -145,3 +145,37 @@ Model reported by the API: typesafe/jev-1.13-20260917. Each state asked 20 times
 | inlet_valve_stuck | 56 | 96.0 % | 2 | none ×45 | 3 publishes |
 | level_sensor_frozen | 56 | 91.1 % | 0 | none ×100 | 5 publishes |
 | heater_runaway | 56 | 93.8 % | 5 | none ×70 | 3 publishes |
+
+## 9. How fast can the interpretation follow the plant?
+
+Jev 1.13 through OpenRouter, called from a cloud VM. Five fault scenarios plus normal operation, several runs each with the fault at a different phase of the publishing cycle. The delay runs from the instant the fault starts in the simulated plant to the moment an interpretation naming it is ready.
+
+| Setup | Fault runs | Delay p50 ms | p95 ms | max ms | Never named | Calls per hour | Call ms p50 / p99 / max | Second request sent | Errors | False alarms in normal runs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 s, asked at every publish | 15 | 3067 | 6059 | 6059 | 0 | 3 330 | 150 / 489 / 746 | 0.0 % | 0 | 0 |
+| 250 ms, asked at every publish | 15 | 2249 | 5377 | 5377 | 0 | 11 970 | 141 / 351 / 629 | 0.0 % | 0 | 0 |
+| 100 ms, asked at every publish | 15 | 1863 | 5358 | 5358 | 0 | 22 770 | 145 / 396 / 1008 | 0.0 % | 0 | 0 |
+| fast path, no second request | 15 | 2736 | 5978 | 5978 | 0 | 3 375 | 145 / 552 / 849 | 0.0 % | 0 | 0 |
+| fast path | 15 | 3275 | 5894 | 5894 | 0 | 3 285 | 146 / 486 / 780 | 5.7 % | 0 | 0 |
+
+Median delay per scenario, in ms:
+
+| Scenario | 1 s, asked at every publish | 250 ms, asked at every publish | 100 ms, asked at every publish | fast path, no second request | fast path |
+|---|---|---|---|---|---|
+| pump_trip | 142 | 276 | 182 | 245 | 181 |
+| outlet_blockage | 4257 | 4163 | 4054 | 4167 | 4047 |
+| inlet_valve_stuck | 2748 | 2169 | 1863 | 2335 | 3443 |
+| level_sensor_frozen | 5815 | 5220 | 5150 | 5571 | 5552 |
+| heater_runaway | 2773 | 2066 | 1650 | 2545 | 2978 |
+
+### A clean event: the pump trips
+
+The evidence is in the data the instant the fault starts, so the delay is the pipeline's alone.
+
+| Setup | Runs | min ms | p50 ms | p90 ms | max ms | Never named |
+|---|---|---|---|---|---|---|
+| 1 s, asked at every publish | 15 | 248 | 656 | 1065 | 1143 | 0 |
+| 250 ms, asked at every publish | 15 | 135 | 256 | 361 | 378 | 0 |
+| 100 ms, asked at every publish | 15 | 117 | 172 | 269 | 279 | 0 |
+| fast path, no second request | 15 | 117 | 177 | 267 | 300 | 0 |
+| fast path | 15 | 116 | 216 | 316 | 364 | 0 |

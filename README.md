@@ -43,9 +43,10 @@ you how the pipeline behaves, and nothing about how good any real model is.
 
 ## Results
 
-`results/` holds the report and figures of the run behind the article (stand-in model,
-then Jev 1.13 through OpenRouter, 30 November 2026). `scripts/bench.sh` and
-`analysis/analyze.py` regenerate them under `out/`.
+`results/` holds the report and figures of the runs behind the article (stand-in model,
+then Jev 1.13 through OpenRouter, 29 and 30 November 2026). `scripts/bench.sh` and
+`analysis/analyze.py` regenerate them under `out/`. The speed comparison is in sections 9
+of `results/report.md` and in `results/figures/speed.png`.
 
 ## The three binaries
 
