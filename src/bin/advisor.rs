@@ -116,6 +116,9 @@ enum Command {
         engine_timeout_ms: u64,
         #[arg(long)]
         out: PathBuf,
+        /// Also write every rebuilt state, as handed to the engine, to this file.
+        #[arg(long)]
+        dump_states: Option<PathBuf>,
     },
 }
 
@@ -548,10 +551,14 @@ async fn live(o: LiveOptions, engine: Engine) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn replay(stream: PathBuf, engine: Engine, runs: u32, include_note: bool, out: PathBuf) -> anyhow::Result<()> {
+async fn replay(stream: PathBuf, engine: Engine, runs: u32, include_note: bool, out: PathBuf, dump_states: Option<PathBuf>) -> anyhow::Result<()> {
     let (_, batches) = record::read(&stream).with_context(|| format!("reading {}", stream.display()))?;
     let questions = bench_questions();
     let mut writer = record::Writer::create(&out)?;
+    let mut dump = match &dump_states {
+        Some(p) => Some(record::Writer::create(p)?),
+        None => None,
+    };
     for run in 0..runs {
         let mut cache = StateCache::new(include_note);
         for batch in &batches {
@@ -560,6 +567,9 @@ async fn replay(stream: PathBuf, engine: Engine, runs: u32, include_note: bool, 
                 continue;
             }
             let snapshot = cache.snapshot();
+            if let (Some(d), 0) = (dump.as_mut(), run) {
+                d.write(&json!({"seq": snapshot.seq, "publish_time_us": snapshot.publish_time_us, "state_hash": snapshot.state_hash, "state": snapshot.state}))?;
+            }
             if let Some(reason) = guard(&snapshot) {
                 writer.write(&advisory_line(&snapshot, &engine, reason, None, json!({"run": run})))?;
                 continue;
@@ -620,9 +630,9 @@ async fn main() -> anyhow::Result<()> {
             };
             live(options, engine).await
         }
-        Command::Replay { stream, engine, runs, include_note, engine_timeout_ms, out } => {
+        Command::Replay { stream, engine, runs, include_note, engine_timeout_ms, out, dump_states } => {
             let engine = build_engine(engine, Duration::from_millis(engine_timeout_ms))?;
-            replay(stream, engine, runs, include_note, out).await
+            replay(stream, engine, runs, include_note, out, dump_states).await
         }
     }
 }
